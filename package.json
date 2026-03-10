@@ -1,0 +1,25 @@
+{
+  "name": "movie-systems-design",
+  "version": "1.0.0",
+  "description": "LLM-integrated movie data enrichment and recommendation system",
+  "main": "dist/index.js",
+  "scripts": {
+    "start": "ts-node src/index.ts",
+    "build": "tsc",
+    "enrich": "ts-node -e \"import { initDatabases } from './src/db'; import { runEnrichmentPipeline, printEnrichmentSummary } from './src/enrichment/enrich'; (async () => { await initDatabases(); const r = await runEnrichmentPipeline(); printEnrichmentSummary(r.movies); })()\"",
+    "demo": "ts-node src/index.ts"
+  },
+  "keywords": ["movies", "llm", "enrichment", "recommendation", "sqlite"],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "dotenv": "^17.3.1",
+    "openai": "^6.27.0",
+    "sql.js": "^1.14.1",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.9.3"
+  },
+  "devDependencies": {
+    "@types/node": "^25.4.0"
+  }
+}
