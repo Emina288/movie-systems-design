@@ -2,10 +2,64 @@ import OpenAI from "openai";
 import { config } from "./config";
 
 /**
- * Unified LLM client that switches between mock responses and real OpenAI calls.
- * To switch to real calls: set USE_MOCK=false and OPENAI_API_KEY in .env
+ * Unified LLM client with mock/OpenAI toggle.
+ *
+ * Production features:
+ * - Exponential backoff retry (handles 429 rate limits and transient 5xx errors)
+ * - Rate limiting via configurable delay between calls
+ * - Task-type routing for mock responses (no fragile string matching)
+ * - Per-call temperature control (low for enrichment, higher for creative tasks)
+ * - Token usage tracking with cost estimation
  */
 
+// ── Types ──
+
+export type TaskType =
+  | "enrichment"
+  | "recommendation"
+  | "user_summary"
+  | "comparison"
+  | "prediction"
+  | "nl_query";
+
+export interface LLMOptions {
+  /** Task type for mock routing and logging */
+  taskType: TaskType;
+  /** Override default temperature (0.3). Use lower for structured data, higher for creative. */
+  temperature?: number;
+}
+
+export interface LLMResponse {
+  content: string;
+  model: string;
+  usage?: { promptTokens: number; completionTokens: number };
+}
+
+// ── Token/Cost Tracking ──
+
+const usageTracker = {
+  totalPromptTokens: 0,
+  totalCompletionTokens: 0,
+  totalCalls: 0,
+};
+
+/** Get cumulative API usage stats and estimated cost */
+export function getUsageStats(): {
+  totalCalls: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  estimatedCostUSD: number;
+} {
+  // gpt-4o-mini pricing: $0.15/1M input, $0.60/1M output
+  const inputCost = (usageTracker.totalPromptTokens / 1_000_000) * 0.15;
+  const outputCost = (usageTracker.totalCompletionTokens / 1_000_000) * 0.60;
+  return {
+    ...usageTracker,
+    estimatedCostUSD: Math.round((inputCost + outputCost) * 10000) / 10000,
+  };
+}
+
+// ── OpenAI Client (lazy singleton) ──
 let openaiClient: OpenAI | null = null;
 
 function getOpenAIClient(): OpenAI {
@@ -15,79 +69,133 @@ function getOpenAIClient(): OpenAI {
   return openaiClient;
 }
 
-export interface LLMResponse {
-  content: string;
-  model: string;
-  usage?: { promptTokens: number; completionTokens: number };
-}
+// ── Public API ──
 
 /**
- * Send a prompt to the LLM and get a response.
- * Uses mock responses when USE_MOCK=true, real OpenAI API otherwise.
+ * Send a prompt to the LLM and get a structured JSON response.
+ * Routes to mock or real OpenAI based on config.useMock.
  */
 export async function llmComplete(
   systemPrompt: string,
-  userPrompt: string
+  userPrompt: string,
+  options: LLMOptions = { taskType: "nl_query" }
 ): Promise<LLMResponse> {
   if (config.useMock) {
-    return mockComplete(systemPrompt, userPrompt);
+    return mockComplete(options.taskType, userPrompt);
   }
-  return openaiComplete(systemPrompt, userPrompt);
+  return openaiComplete(systemPrompt, userPrompt, options);
 }
 
 // ── Real OpenAI Implementation ──
 
+/** Default temperature by task type: lower = more deterministic */
+const DEFAULT_TEMPERATURES: Record<TaskType, number> = {
+  enrichment: 0.2,      // Structured data — needs consistency
+  recommendation: 0.5,  // Some creativity in reasoning
+  user_summary: 0.3,    // Analytical but readable
+  comparison: 0.3,      // Analytical
+  prediction: 0.2,      // Needs precision
+  nl_query: 0.4,        // Balanced
+};
+
+/**
+ * Call OpenAI with retry and exponential backoff.
+ * Retries on: 429 (rate limit), 500, 502, 503 (transient server errors).
+ */
 async function openaiComplete(
   systemPrompt: string,
-  userPrompt: string
+  userPrompt: string,
+  options: LLMOptions
 ): Promise<LLMResponse> {
   const client = getOpenAIClient();
-  const response = await client.chat.completions.create({
-    model: config.openai.model,
-    messages: [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: userPrompt },
-    ],
-    temperature: 0.3,
-    response_format: { type: "json_object" },
-  });
+  const temperature = options.temperature ?? DEFAULT_TEMPERATURES[options.taskType];
+  const maxRetries = 3;
 
-  return {
-    content: response.choices[0]?.message?.content || "{}",
-    model: response.model,
-    usage: response.usage
-      ? {
-          promptTokens: response.usage.prompt_tokens,
-          completionTokens: response.usage.completion_tokens,
-        }
-      : undefined,
-  };
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      // Rate limiting: small delay between calls to avoid 429s
+      if (usageTracker.totalCalls > 0) {
+        await sleep(200); // 200ms between calls ≈ 5 req/sec
+      }
+
+      const response = await client.chat.completions.create({
+        model: config.openai.model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        temperature,
+        response_format: { type: "json_object" },
+      });
+
+      // Track usage
+      usageTracker.totalCalls++;
+      if (response.usage) {
+        usageTracker.totalPromptTokens += response.usage.prompt_tokens;
+        usageTracker.totalCompletionTokens += response.usage.completion_tokens;
+      }
+
+      return {
+        content: response.choices[0]?.message?.content || "{}",
+        model: response.model,
+        usage: response.usage
+          ? {
+              promptTokens: response.usage.prompt_tokens,
+              completionTokens: response.usage.completion_tokens,
+            }
+          : undefined,
+      };
+    } catch (err: any) {
+      const status = err?.status || err?.response?.status;
+      const isRetryable = [429, 500, 502, 503].includes(status);
+
+      if (isRetryable && attempt < maxRetries) {
+        // Exponential backoff: 1s, 2s, 4s
+        const delay = Math.pow(2, attempt - 1) * 1000;
+        console.warn(
+          `  ⚠ API error (${status}), retrying in ${delay / 1000}s... (attempt ${attempt}/${maxRetries})`
+        );
+        await sleep(delay);
+        continue;
+      }
+
+      // Non-retryable or max retries exceeded
+      throw new Error(
+        `OpenAI API call failed after ${attempt} attempt(s): ${err.message || err}`
+      );
+    }
+  }
+
+  // Should never reach here, but TypeScript needs it
+  throw new Error("Unexpected: exceeded retry loop");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // ── Mock Implementation ──
-// Generates deterministic, realistic-looking responses for development/testing.
+// Generates deterministic, data-aware responses for development/testing.
+// Mock functions parse the actual prompt data to return contextually relevant results.
 
 function mockComplete(
-  systemPrompt: string,
+  taskType: TaskType,
   userPrompt: string
 ): Promise<LLMResponse> {
-  let content: string;
+  const generators: Record<TaskType, (prompt: string) => string> = {
+    enrichment: generateMockEnrichment,
+    recommendation: generateMockRecommendation,
+    user_summary: generateMockUserSummary,
+    comparison: generateMockComparison,
+    prediction: generateMockPrediction,
+    nl_query: generateMockGeneral,
+  };
 
-  if (systemPrompt.includes("film analyst") && systemPrompt.includes("enrich")) {
-    content = generateMockEnrichment(userPrompt);
-  } else if (systemPrompt.includes("prediction engine")) {
-    content = generateMockPrediction(userPrompt);
-  } else if (systemPrompt.includes("behavior analyst")) {
-    content = generateMockUserSummary(userPrompt);
-  } else if (systemPrompt.includes("film industry analyst") || systemPrompt.includes("Compare movies")) {
-    content = generateMockComparison(userPrompt);
-  } else if (systemPrompt.includes("recommendation engine")) {
-    content = generateMockRecommendation(userPrompt);
-  } else if (systemPrompt.includes("database assistant")) {
-    content = generateMockGeneral(userPrompt);
-  } else {
-    content = generateMockGeneral(userPrompt);
-  }
+  const content = generators[taskType](userPrompt);
+
+  usageTracker.totalCalls++;
+  usageTracker.totalPromptTokens += 500;
+  usageTracker.totalCompletionTokens += 300;
 
   return Promise.resolve({
     content,

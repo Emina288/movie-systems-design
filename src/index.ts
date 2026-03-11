@@ -1,5 +1,6 @@
 import { initDatabases } from "./db";
 import { config } from "./config";
+import { getUsageStats } from "./llm";
 import { runEnrichmentPipeline, printEnrichmentSummary } from "./enrichment/enrich";
 import { MovieSystem } from "./system/movieSystem";
 
@@ -37,6 +38,14 @@ async function main(): Promise<void> {
   // ── Step 4: Demo Queries ──
   console.log("━━━ Step 4: Demonstration Queries ━━━\n");
   await runDemoQueries(system);
+
+  // ── Usage Stats ──
+  const stats = getUsageStats();
+  console.log("━━━ LLM Usage Stats ━━━");
+  console.log(`  Total API calls: ${stats.totalCalls}`);
+  console.log(`  Prompt tokens: ${stats.totalPromptTokens.toLocaleString()}`);
+  console.log(`  Completion tokens: ${stats.totalCompletionTokens.toLocaleString()}`);
+  console.log(`  Estimated cost: $${stats.estimatedCostUSD.toFixed(4)}`);
 
   console.log("\n╔══════════════════════════════════════════════════════════╗");
   console.log("║                    Demo Complete                        ║");
@@ -80,13 +89,13 @@ async function runDemoQueries(system: MovieSystem): Promise<void> {
     const testUserId = availableUsers[0];
     console.log(`\n  Analyzing user ${testUserId}...`);
     const profile = await system.summarizeUserPreferences(testUserId);
-    if (profile.userProfile) {
-      console.log(`  Viewer Archetype: ${profile.userProfile.viewerArchetype || "N/A"}`);
-      console.log(`  Preferred Genres: ${profile.userProfile.preferredGenres?.join(", ")}`);
-      console.log(`  Top Themes: ${profile.userProfile.topThemes?.join(", ")}`);
-      console.log(`  Summary: ${profile.summary}`);
-    } else {
+    if ("error" in profile) {
       console.log(`  Result: ${JSON.stringify(profile, null, 2)}`);
+    } else {
+      console.log(`  Viewer Archetype: ${profile.userProfile.viewerArchetype}`);
+      console.log(`  Preferred Genres: ${profile.userProfile.preferredGenres.join(", ")}`);
+      console.log(`  Top Themes: ${profile.userProfile.topThemes.join(", ")}`);
+      console.log(`  Summary: ${profile.summary}`);
     }
   } else {
     console.log("  No users with enriched movie ratings found.");
@@ -105,11 +114,11 @@ async function runDemoQueries(system: MovieSystem): Promise<void> {
     console.log(`\n  Comparing: ${compareNames.join(" vs ")}`);
 
     const comparison = await system.compareMovies(compareIds);
-    if (comparison.comparison) {
+    if ("error" in comparison) {
+      console.log(`  Error: ${comparison.error}`);
+    } else {
       console.log(`  Analysis: ${comparison.comparison.analysis?.substring(0, 200)}...`);
       console.log(`  Verdict: ${comparison.comparison.verdict}`);
-    } else {
-      console.log(`  Result: ${JSON.stringify(comparison, null, 2)}`);
     }
   }
   console.log("");
@@ -123,7 +132,9 @@ async function runDemoQueries(system: MovieSystem): Promise<void> {
     const predUserId = availableUsers[0];
     console.log(`\n  Predicting ratings for user ${predUserId}...`);
     const predictions = await system.predictRatings(predUserId);
-    if (predictions.predictions) {
+    if ("error" in predictions) {
+      console.log(`  Result: ${JSON.stringify(predictions).substring(0, 200)}`);
+    } else {
       console.log("  Predictions:");
       for (const p of predictions.predictions.slice(0, 5)) {
         console.log(
@@ -131,8 +142,6 @@ async function runDemoQueries(system: MovieSystem): Promise<void> {
         );
       }
       console.log(`  Methodology: ${predictions.methodology}`);
-    } else {
-      console.log(`  Result: ${JSON.stringify(predictions).substring(0, 200)}`);
     }
   }
   console.log("");
@@ -145,9 +154,9 @@ async function runDemoQueries(system: MovieSystem): Promise<void> {
   const nlQuery = "What are the most effective low-budget films with positive sentiment?";
   console.log(`\n  Query: "${nlQuery}"`);
   const nlResult = await system.query(nlQuery);
-  console.log(`  Type: ${nlResult.queryType || "N/A"}`);
-  console.log(`  Interpretation: ${nlResult.interpretation || nlResult.response || "N/A"}`);
-  console.log(`  Insight: ${nlResult.insight || nlResult.details || "N/A"}`);
+  console.log(`  Type: ${nlResult.queryType}`);
+  console.log(`  Interpretation: ${nlResult.interpretation}`);
+  console.log(`  Insight: ${nlResult.insight}`);
 }
 
 // Run

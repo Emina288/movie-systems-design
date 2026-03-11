@@ -1,10 +1,7 @@
 import {
   getEnrichedMovies,
-  queryEnrichedMovies,
   getUserRatings,
-  getUserTopMovies,
   getUsersWithEnrichedRatings,
-  getMovieAvgRating,
   EnrichedMovie,
 } from "../db";
 import { llmComplete } from "../llm";
@@ -20,6 +17,96 @@ import {
   NL_QUERY_SYSTEM_PROMPT,
   buildNLQueryPrompt,
 } from "./prompts";
+
+// ── Response Types ──
+
+interface Recommendation {
+  movieId: number;
+  title: string;
+  matchScore: number;
+  reasoning: string;
+}
+
+interface RecommendationResult {
+  queryInterpretation: string;
+  filters: Record<string, string>;
+  recommendations: Recommendation[];
+  totalCandidatesEvaluated: number;
+}
+
+interface UserProfile {
+  preferredGenres: string[];
+  avoidedGenres: string[];
+  averageRating: number;
+  ratingPattern: string;
+  sentimentPreference: string;
+  budgetPreference: string;
+  topThemes: string[];
+  viewerArchetype: string;
+}
+
+interface UserSummaryResult {
+  userProfile: UserProfile;
+  summary: string;
+}
+
+interface ComparisonResult {
+  comparison: {
+    criteria: string[];
+    movies: {
+      title: string;
+      strengths: string[];
+      weaknesses: string[];
+      metrics: Record<string, string | number>;
+    }[];
+    dimensionWinners?: Record<string, string>;
+    analysis: string;
+    verdict: string;
+  };
+}
+
+interface PredictionResult {
+  predictions: {
+    movieId: number;
+    title: string;
+    predictedRating: number;
+    confidence: number;
+    reasoning: string;
+  }[];
+  methodology: string;
+}
+
+interface NLQueryResult {
+  queryType: "filter" | "aggregate" | "rank" | "describe";
+  interpretation: string;
+  results: any[];
+  insight: string;
+}
+
+interface ErrorResult {
+  error: string;
+  suggestion?: string;
+  availableUsers?: number[];
+  availableIds?: { id: number; title: string }[];
+}
+
+/**
+ * Safely parse JSON from an LLM response.
+ * Handles markdown-wrapped JSON and malformed responses.
+ */
+function safeParseLLMResponse<T>(content: string): T {
+  // Try direct parse first
+  try {
+    return JSON.parse(content);
+  } catch {
+    // Try extracting JSON from markdown wrapping
+    const jsonMatch = content.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      return JSON.parse(jsonMatch[0]);
+    }
+    throw new Error(`Failed to parse LLM response as JSON: ${content.substring(0, 200)}`);
+  }
+}
 
 /**
  * MovieSystem: LLM-integrated engine for movie recommendations,
@@ -45,7 +132,7 @@ export class MovieSystem {
    * TASK 1: Personalized Movie Recommendations
    * Takes a natural language query and returns matched movies with reasoning.
    */
-  async recommend(query: string): Promise<any> {
+  async recommend(query: string): Promise<RecommendationResult> {
     console.log(`  🎬 Processing recommendation: "${query}"`);
 
     // Pre-filter movies based on keyword matching for efficiency
@@ -54,24 +141,24 @@ export class MovieSystem {
 
     const response = await llmComplete(
       RECOMMENDATION_SYSTEM_PROMPT,
-      buildRecommendationPrompt(query, candidates)
+      buildRecommendationPrompt(query, candidates),
+      { taskType: "recommendation" }
     );
 
-    const result = JSON.parse(response.content);
-    return result;
+    return safeParseLLMResponse<RecommendationResult>(response.content);
   }
 
   /**
    * TASK 2: User Preference Summary
    * Analyzes a user's rating history against enriched movie data.
    */
-  async summarizeUserPreferences(userId: number): Promise<any> {
+  async summarizeUserPreferences(userId: number): Promise<UserSummaryResult | ErrorResult> {
     console.log(`  👤 Analyzing preferences for user ${userId}...`);
 
     // Get this user's ratings and join with enriched data
     const userRatings = getUserRatings(userId);
 
-    // Cross-reference with enriched movies
+    // Cross-reference with enriched movies (Map for O(1) lookup)
     const enrichedMap = new Map(this.enrichedMovies.map((m) => [m.movieId, m]));
 
     const ratedEnriched = userRatings
@@ -102,17 +189,18 @@ export class MovieSystem {
 
     const response = await llmComplete(
       USER_SUMMARY_SYSTEM_PROMPT,
-      buildUserSummaryPrompt(userId, ratedEnriched)
+      buildUserSummaryPrompt(userId, ratedEnriched),
+      { taskType: "user_summary" }
     );
 
-    return JSON.parse(response.content);
+    return safeParseLLMResponse<UserSummaryResult>(response.content);
   }
 
   /**
    * TASK 3: Comparative Analysis
    * Compares 2+ movies across all enriched dimensions.
    */
-  async compareMovies(movieIds: number[]): Promise<any> {
+  async compareMovies(movieIds: number[]): Promise<ComparisonResult | ErrorResult> {
     console.log(`  ⚖️  Comparing ${movieIds.length} movies...`);
 
     const movies = movieIds
@@ -131,29 +219,31 @@ export class MovieSystem {
 
     const response = await llmComplete(
       COMPARISON_SYSTEM_PROMPT,
-      buildComparisonPrompt(movies)
+      buildComparisonPrompt(movies),
+      { taskType: "comparison" }
     );
 
-    return JSON.parse(response.content);
+    return safeParseLLMResponse<ComparisonResult>(response.content);
   }
 
   /**
    * TASK 4: Rating Prediction
    * Predicts how a user would rate un-seen enriched movies.
+   * Uses two-stage prompt chaining: profile generation → rating prediction.
    */
   async predictRatings(
     userId: number,
     candidateMovieIds?: number[]
-  ): Promise<any> {
+  ): Promise<PredictionResult | ErrorResult> {
     console.log(`  🔮 Predicting ratings for user ${userId}...`);
 
-    // First, generate user profile
+    // Stage 1: Generate user profile via summarizeUserPreferences
     const profileResult = await this.summarizeUserPreferences(userId);
-    if (profileResult.error) return profileResult;
+    if ("error" in profileResult) return profileResult;
 
     const userProfile = JSON.stringify(profileResult.userProfile, null, 2);
 
-    // Get movies the user hasn't rated
+    // Stage 2: Predict ratings for unrated movies
     const userRatings = getUserRatings(userId);
     const ratedIds = new Set(userRatings.map((r) => r.movieId));
 
@@ -164,7 +254,7 @@ export class MovieSystem {
         .map((id) => this.enrichedMovies.find((m) => m.movieId === id))
         .filter((m): m is EnrichedMovie => m !== undefined);
     } else {
-      // Pick up to 10 random unrated enriched movies
+      // Pick up to 10 unrated enriched movies
       candidates = this.enrichedMovies
         .filter((m) => !ratedIds.has(m.movieId))
         .slice(0, 10);
@@ -178,34 +268,36 @@ export class MovieSystem {
 
     const response = await llmComplete(
       PREDICTION_SYSTEM_PROMPT,
-      buildPredictionPrompt(userProfile, candidates)
+      buildPredictionPrompt(userProfile, candidates),
+      { taskType: "prediction" }
     );
 
-    return JSON.parse(response.content);
+    return safeParseLLMResponse<PredictionResult>(response.content);
   }
 
   /**
    * TASK 5: Natural Language Query
    * Handles free-form questions about the movie dataset.
    */
-  async query(naturalLanguageQuery: string): Promise<any> {
+  async query(naturalLanguageQuery: string): Promise<NLQueryResult> {
     console.log(`  💬 Processing query: "${naturalLanguageQuery}"`);
 
     const response = await llmComplete(
       NL_QUERY_SYSTEM_PROMPT,
-      buildNLQueryPrompt(naturalLanguageQuery, this.enrichedMovies)
+      buildNLQueryPrompt(naturalLanguageQuery, this.enrichedMovies),
+      { taskType: "nl_query" }
     );
 
-    return JSON.parse(response.content);
+    return safeParseLLMResponse<NLQueryResult>(response.content);
   }
 
   /**
    * Pre-filter movies based on keywords in the query.
-   * This reduces the context sent to the LLM for efficiency.
+   * Reduces context sent to the LLM for token efficiency and relevance.
+   * Filters on: genre, sentiment, revenue tier, budget tier, themes, effectiveness.
    */
   private preFilterMovies(query: string): EnrichedMovie[] {
     const q = query.toLowerCase();
-
     let filtered = [...this.enrichedMovies];
 
     // Genre filters
@@ -244,7 +336,27 @@ export class MovieSystem {
       filtered = filtered.filter((m) => m.budgetTier === "high");
     }
 
-    // If filters reduced too aggressively, return all
+    // Thematic filters — check if query mentions any theme keywords
+    const themeKeywords = [
+      "redemption", "love", "betrayal", "adventure", "coming-of-age",
+      "survival", "justice", "family", "power", "sacrifice",
+      "identity", "freedom", "corruption", "friendship", "revenge",
+    ];
+    const matchedThemes = themeKeywords.filter((t) => q.includes(t));
+    if (matchedThemes.length > 0) {
+      filtered = filtered.filter((m) =>
+        matchedThemes.some((t) =>
+          (m.thematicTags || "").toLowerCase().includes(t)
+        )
+      );
+    }
+
+    // Effectiveness filters
+    if (q.includes("high effectiveness") || q.includes("most effective") || q.includes("best produced")) {
+      filtered = filtered.filter((m) => m.productionEffectivenessScore >= 6.0);
+    }
+
+    // Safety fallback: if filters were too aggressive, return all
     if (filtered.length < 5) {
       return this.enrichedMovies;
     }
